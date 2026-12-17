@@ -1,0 +1,51 @@
+name: Refresh mod.io plugins
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 */6 * * *'
+permissions:
+  contents: write
+concurrency:
+  group: modio-feed
+  cancel-in-progress: false
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    env:
+      MODIO_API_KEY: ${{ secrets.MODIO_API_KEY }}
+      MODIO_GAME_ID: ${{ secrets.MODIO_GAME_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch optional feed
+        if: env.MODIO_API_KEY != '' && env.MODIO_GAME_ID != ''
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.parse
+          from pathlib import Path
+          game = os.environ['MODIO_GAME_ID']
+          if not game.isdigit():
+              raise ValueError('Invalid mod.io game ID')
+          query = urllib.parse.urlencode({'api_key': os.environ['MODIO_API_KEY'], '_sort': '-downloads_total', '_limit': 3})
+          url = 'https://api.mod.io/v1/games/' + game + '/mods?' + query
+          try:
+              with urllib.request.urlopen(url, timeout=30) as response:
+                  data = json.load(response)
+          except Exception:
+              raise SystemExit('mod.io request failed; retaining previous feed')
+          mods = []
+          for m in data['data']:
+              mods.append({'name': m['name'], 'summary': m.get('summary', ''), 'url': m['profile_url'], 'image': m.get('logo', {}).get('thumb_640x360', ''), 'downloads': m.get('stats', {}).get('downloads_total', 0)})
+          Path('popular-plugins.json').write_text(json.dumps(mods, ensure_ascii=False, indent=2) + '\n')
+          PY
+      - name: Remove feed if disabled
+        if: env.MODIO_API_KEY == '' || env.MODIO_GAME_ID == ''
+        run: rm -f popular-plugins.json
+      - name: Publish changes
+        run: |
+          git add -A -- popular-plugins.json || test ! -e popular-plugins.json
+          git diff --cached --quiet && exit 0
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Refresh popular mod.io plugins'
+          git pull --rebase
+          git push
