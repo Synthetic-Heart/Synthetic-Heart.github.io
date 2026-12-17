@@ -16,31 +16,49 @@ jobs:
       MODIO_GAME_ID: ${{ secrets.MODIO_GAME_ID }}
     steps:
       - uses: actions/checkout@v4
+      - name: Validate mod.io configuration
+        run: |
+          if [ -z "$MODIO_API_KEY" ]; then
+            echo "::warning title=mod.io configuration::MODIO_API_KEY is missing or unavailable to this workflow."
+          fi
+          if [ -z "$MODIO_GAME_ID" ]; then
+            echo "::warning title=mod.io configuration::MODIO_GAME_ID is missing or unavailable to this workflow."
+          elif ! [[ "$MODIO_GAME_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::warning title=mod.io configuration::MODIO_GAME_ID must be a positive numeric game ID."
+          fi
       - name: Fetch optional feed
         if: env.MODIO_API_KEY != '' && env.MODIO_GAME_ID != ''
         run: |
           python3 - <<'PY'
-          import json, os, urllib.request, urllib.parse
+          import json, os, urllib.request, urllib.parse, urllib.error
           from pathlib import Path
           game = os.environ['MODIO_GAME_ID']
-          if not game.isdigit():
-              raise ValueError('Invalid mod.io game ID')
+          if not game.isascii() or not game.isdigit() or int(game) <= 0:
+              raise SystemExit(1)
           query = urllib.parse.urlencode({'api_key': os.environ['MODIO_API_KEY'], '_sort': '-downloads_total', '_limit': 3})
           url = 'https://api.mod.io/v1/games/' + game + '/mods?' + query
           try:
               with urllib.request.urlopen(url, timeout=30) as response:
                   data = json.load(response)
-          except Exception:
-              raise SystemExit('mod.io request failed; retaining previous feed')
+          except urllib.error.HTTPError as e:
+              hints = {400: 'Invalid request or query parameters', 401: 'API key invalid or unauthorized', 403: 'Access denied; check API key permissions and game visibility', 404: 'Game not found; check game ID and visibility', 429: 'API rate limit exceeded'}
+              print(f"::warning title=mod.io API::HTTP {e.code}: {hints.get(e.code, 'API request failed')}. Previous feed retained.")
+              raise SystemExit(1)
+          except (urllib.error.URLError, TimeoutError, ValueError):
+              print("::warning title=mod.io API::Network error, timeout or invalid JSON response. Previous feed retained.")
+              raise SystemExit(1)
+          if not isinstance(data, dict) or not isinstance(data.get('data'), list):
+              print("::warning title=mod.io API::Unexpected response structure. Previous feed retained.")
+              raise SystemExit(1)
+          if not data['data']:
+              print("::warning title=mod.io API::No mods returned. Check game ID, visibility and published mods.")
           mods = []
           for m in data['data']:
               mods.append({'name': m['name'], 'summary': m.get('summary', ''), 'url': m['profile_url'], 'image': m.get('logo', {}).get('thumb_640x360', ''), 'downloads': m.get('stats', {}).get('downloads_total', 0)})
           Path('popular-plugins.json').write_text(json.dumps(mods, ensure_ascii=False, indent=2) + '\n')
           PY
-      - name: Remove feed if disabled
-        if: env.MODIO_API_KEY == '' || env.MODIO_GAME_ID == ''
-        run: rm -f popular-plugins.json
       - name: Publish changes
+        if: env.MODIO_API_KEY != '' && env.MODIO_GAME_ID != ''
         run: |
           git add -A -- popular-plugins.json || test ! -e popular-plugins.json
           git diff --cached --quiet && exit 0
